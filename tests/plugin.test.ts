@@ -13,6 +13,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { createPluginRuntimeTestHost } from "@emdash-cms/plugin-test";
 
+import readme from "../README.md?raw";
+
+import { formSnippet } from "../src/admin";
+
 type Host = Awaited<ReturnType<typeof createPluginRuntimeTestHost>>;
 
 let host: Host | undefined;
@@ -676,7 +680,8 @@ describe("管理画面", () => {
 		const page = await host.admin.loadPage("/settings");
 		const code = page.blocks.find((b) => b.type === "code") as { code?: string } | undefined;
 		expect(code?.code).toContain('name="website"');
-		expect(code?.code).toContain('data-sitekey="0x4AAAAAAAAAAAAAAAAAAAAA"');
+		// サイトキーは実行時に token から受け取るので、雛形には焼かない（C-1。以前は焼いていた）
+		expect(code?.code).not.toContain("data-sitekey");
 		expect(code?.code).toContain("/submit");
 		expect(code?.code).toContain("/token");
 	});
@@ -881,5 +886,451 @@ describe("設定の保存", () => {
 			turnstileSecretKey: "",
 		});
 		expect(String(after.toast?.message)).toContain("1件");
+	});
+});
+
+/**
+ * 雛形（設定ページの code ブロック）の中身。
+ *
+ * 文字列検査なので、**動くこと**は言えない。動くかどうかは、雛形を貼ったページを
+ * ローカルで通す突き合わせ（計画 5章 C-1 の7通り）で見る（この試験では未検証）。
+ *
+ * そのため、動きを名乗る項目は「定義がある」では通さず、**呼び出される場所（順序・直前直後）**を見る。
+ * 字句が在るかどうかしか言えない項目は、it の名前に「（字句の有無のみ）」と書く。
+ * 変異（呼び出しの削除・順序の入れ替え）を入れて落ちることを、複製で確かめてある（設置手順 2026-11-25）。
+ */
+describe("サイトに貼る雛形", () => {
+	async function snippet(): Promise<string> {
+		host = await setup();
+		const page = await host.admin.loadPage("/settings");
+		const codes = page.blocks.filter((b) => b.type === "code") as Array<{ code?: string }>;
+		// 設定ページの code ブロックは雛形の1つだけ（CSS は雛形の文字列の中）
+		expect(codes).toHaveLength(1);
+		return String(codes[0]?.code);
+	}
+
+	/** `needle` から最初の `until` までの切り出し。見つからなければ落とす（空で通さない）。 */
+	function between(code: string, needle: string, until: string): string {
+		const from = code.indexOf(needle);
+		expect(from, `${needle} が無い`).toBeGreaterThanOrEqual(0);
+		const to = code.indexOf(until, from + needle.length);
+		expect(to, `${until} が無い`).toBeGreaterThan(from);
+		return code.slice(from, to);
+	}
+
+	it("受け口の包み（{ success, data }）をほどいてから読む（字句の有無のみ）", async () => {
+		const code = await snippet();
+		expect(code).toContain('"data" in payload');
+		// 札も送信の返りも、ほどいた値から読む
+		expect(code).toContain("unwrap(await response.json()");
+	});
+
+	it("欄ごとのエラーの表示先が name / email / message の3つあり、result.fields を回して表示する", async () => {
+		const code = await snippet();
+		for (const field of ["name", "email", "message"]) {
+			expect(code).toContain(`data-error-for="${field}"`);
+		}
+		const loop = between(code, "if (result && result.fields) {", "resetTurnstile();");
+		expect(loop).toContain("Object.keys(result.fields)");
+		expect(loop).toContain("[data-error-for=");
+		expect(loop).toContain("el.hidden = false");
+		expect(loop).toContain("el.textContent = String(result.fields[keys[i]])");
+	});
+
+	it("minlength を含まない（二重の門を戻さない）。maxlength は残る", async () => {
+		const code = await snippet();
+		expect(code).not.toContain("minlength");
+		expect(code).toContain('maxlength="4000"');
+		expect(code).toContain("0</span> / 4000 文字（10文字以上）");
+	});
+
+	it("失敗の表示の直前と、成功の表示の直前と、通信の失敗で、Turnstile の札を取り直す（呼び出しの位置）", async () => {
+		const code = await snippet();
+		// 欄ごとのエラーを出したあと、失敗の文面を出す直前
+		expect(code).toMatch(/resetTurnstile\(\);\s*show\(errorText\(result,/);
+		// 成功：form.reset() のあと、成功の文面の直前
+		expect(code).toMatch(/form\.reset\(\);[\s\S]*?resetTurnstile\(\);\s*show\(SUCCESS_TEXT, "ok"\);/);
+		// 通信の失敗（札は使われたかもしれない）
+		expect(code).toMatch(/catch \(e\) \{[^}]*?resetTurnstile\(\);\s*show\("通信に失敗しました/);
+		// 定義の中で、札を捨てて reset を呼ぶ
+		const def = between(code, "var resetTurnstile = function () {", "};");
+		expect(def).toContain("hasToken = false;");
+		expect(def).toContain("window.turnstile.reset(widgetId)");
+	});
+
+	it("form.reset() のあと、控えておいた札を入れ直す（2通目が送れる）", async () => {
+		const code = await snippet();
+		// fetch の前に控える
+		expect(code.indexOf("var token = tokenField.value;")).toBeGreaterThan(0);
+		expect(code.indexOf("var token = tokenField.value;")).toBeLessThan(code.indexOf("fetch(SUBMIT_URL"));
+		// reset の直後に戻す
+		expect(code).toMatch(/form\.reset\(\);\s*tokenField\.value = token;/);
+	});
+
+	it("submit で、門（札が無い・送信中）を通ったあとに前回のエラーを消す（clearErrors の呼び出しの位置）", async () => {
+		const code = await snippet();
+		expect(code).toMatch(
+			/addEventListener\("submit", async function \(event\) \{\s*event\.preventDefault\(\);\s*if \(!hasToken \|\| sending\) return;\s*clearErrors\(\);/,
+		);
+		// 消すのはエラー文だけでなく、aria-invalid も
+		const def = between(code, "var clearErrors = function () {", "var show = ");
+		expect(def).toContain('removeAttribute("aria-invalid")');
+		expect(def).toContain("els[i].hidden = true");
+	});
+
+	it("Turnstile は明示描画で、onload と待ち合わせる。受け皿は appendChild より前に設定する（順序）", async () => {
+		const code = await snippet();
+		const append = code.indexOf("document.head.appendChild(api)");
+		expect(append).toBeGreaterThan(0);
+		for (const setting of [
+			"window.__contactTurnstileLoaded = resolve;",
+			"api.onerror = resolve;",
+			"api.src = ",
+		]) {
+			const at = code.indexOf(setting);
+			expect(at, `${setting} が無い`).toBeGreaterThan(0);
+			expect(at, `${setting} が appendChild より後ろ`).toBeLessThan(append);
+		}
+		expect(code).toContain("render=explicit&onload=__contactTurnstileLoaded");
+		// 待ち合わせてから描く
+		expect(code.indexOf("await turnstileReady;")).toBeLessThan(code.indexOf("window.turnstile.render("));
+		// api.js が読めなかったときの表示は、待ち合わせのあと・描く前
+		const afterWait = between(code, "await turnstileReady;", "window.turnstile.render(");
+		expect(afterWait).toContain("!window.turnstile");
+		expect(afterWait).toContain("確認の読み込みに失敗しました");
+	});
+
+	it("ボタンの代入は1か所で、式は hasToken && !sending（押せないまま終わらないことは、この試験では見ていない）", async () => {
+		const code = await snippet();
+		// 唯一の出入口
+		const sync = between(code, "var syncButton = function () {", "};");
+		expect(sync).toContain("button.disabled = !(hasToken && !sending);");
+		// それ以外の場所で、ボタンを直接触らない（無条件の有効化は、札が無いまま押せる穴になる）
+		expect(code.match(/button\.disabled\s*=/g)).toHaveLength(1);
+		// 送信中：ハンドラの中で sending を立て、ボタンへ反映し、finally で下ろして反映する
+		const handler = code.slice(code.indexOf('addEventListener("submit"'));
+		expect(handler).toMatch(/if \(!hasToken \|\| sending\) return;\s*clearErrors\(\);\s*sending = true;\s*syncButton\(\);/);
+		expect(handler).toMatch(/finally \{\s*sending = false;\s*syncButton\(\);\s*\}/);
+	});
+
+	it("Turnstile の callback / expired-callback / error-callback で札の有無を追い、描いた直後には有効にしない。error-callback は理由を出す（expired-callback は何も出さない・この試験は不問）", async () => {
+		const code = await snippet();
+		const opts = between(code, "window.turnstile.render(widget, {", "    } catch (e) {");
+		const cb = between(opts, "callback: function () {", '"expired-callback"');
+		expect(cb).toContain("hasToken = true;");
+		expect(cb).toContain("syncButton();");
+		const expired = between(opts, '"expired-callback": function () {', '"error-callback"');
+		expect(expired).toContain("hasToken = false;");
+		expect(expired).toContain("syncButton();");
+		const err = opts.slice(opts.indexOf('"error-callback": function () {'));
+		expect(err).toContain("hasToken = false;");
+		expect(err).toContain("syncButton();");
+		// 黙って死なせない：押せないまま、理由を出す
+		expect(err).toContain("確認に失敗しました");
+		expect(err.indexOf("syncButton();")).toBeLessThan(err.indexOf("showTokenProblem("));
+		// B-16：画面と状態の帳尻。立てるのは showTokenProblem の中（成功の表示のときは立てない）。札が来たら解除して文面を消す
+		const stp = between(code, "var showTokenProblem = function (text, tone) {", "  };");
+		expect(stp).toContain("tokenProblem = true;");
+		expect(stp.indexOf("tokenProblem = true;")).toBeLessThan(stp.indexOf("show(text, tone);"));
+		expect(cb).toContain("tokenProblem = false;");
+		expect(cb).toMatch(/if \(hadProblem && status && status\.dataset\.tone !== "ok"\) status\.hidden = true;/);
+		// B-11：戻り値に頼らない（公式では戻り値はログの出し方だけ）
+		expect(err).not.toContain("return true");
+		// B-12：期限切れの取り直しを既定に頼らず明示する
+		expect(opts).toContain('"refresh-expired": "auto"');
+		// 描いた直後に、札を待たず有効にしない（初回送信の race）
+		const arm = code.slice(code.indexOf("var arm = async function"), code.indexOf("  arm();"));
+		expect(arm).not.toContain("button.disabled");
+		expect(arm).not.toMatch(/\}\);\s*syncButton\(\)/);
+	});
+
+	it("A-5：札が戻らないときの見張り。reset の中で張り、callback で解除し、2段の文面を出す（位置）", async () => {
+		const code = await snippet();
+		const reset = between(code, "var resetTurnstile = function () {", "  form.addEventListener");
+		// reset() のあとで見張りを張る
+		expect(reset.indexOf("window.turnstile.reset(widgetId)")).toBeGreaterThan(0);
+		expect(reset.indexOf("startWatch(false);")).toBeGreaterThan(reset.indexOf("window.turnstile.reset(widgetId)"));
+		// 札を待ち始める arm() でも張る
+		const arm = code.slice(code.indexOf("var arm = async function"), code.indexOf("  arm();"));
+		expect(arm).toContain("startWatch(true);");
+		expect(arm.indexOf("startWatch(true);")).toBeGreaterThan(arm.indexOf("window.turnstile.render("));
+		// callback で両方の見張りを解除する
+		const cb = between(code, "callback: function () {", '"expired-callback"');
+		expect(cb).toContain("stopWatch();");
+		// C-12：20秒の追記があとで嘘にならないよう、成功表示なら元の文面に戻す（stopWatch の後）
+		expect(cb).toContain('if (status && status.dataset.tone === "ok" && status.textContent !== SUCCESS_TEXT) show(SUCCESS_TEXT, "ok");');
+		expect(cb.indexOf('show(SUCCESS_TEXT, "ok")')).toBeGreaterThan(cb.indexOf("stopWatch();"));
+		// B-19：期限切れでも見張りを張る（黙って死なせない）
+		const exp = between(code, '"expired-callback": function () {', '"error-callback"');
+		expect(exp).toContain("startWatch(false);");
+		expect(exp.indexOf("startWatch(false);")).toBeGreaterThan(exp.indexOf("hasToken = false;"));
+		// 解除は両方のタイマーを消す。張り直す前に前の見張りを解く
+		const stop = between(code, "var stopWatch = function () {", "var startWatch");
+		expect(stop).toContain("clearTimeout(watch1)");
+		expect(stop).toContain("clearTimeout(watch2)");
+		const start = between(code, "var startWatch = function (fromStart) {", "  var arm = ");
+		expect(start).toContain("stopWatch();");
+		expect(start).toContain("setTimeout");
+		expect(start.indexOf("stopWatch();")).toBeLessThan(start.indexOf("setTimeout"));
+		// 第1段（3秒・失敗と書かない）と第2段（20秒・再読み込み）
+		const w1 = between(start, "watch1 = setTimeout", "}, 3000);");
+		const w2 = between(start, "watch2 = setTimeout", "}, 20000);");
+		expect(w1).toContain("showTokenProblem(\"確認を取り直しています…\", \"busy\")");
+		// 第2段：成功のときの文面と、それ以外の文面の2つ。成功のときは tokenProblem を立てない
+		const okAt = w2.indexOf('dataset.tone === "ok"');
+		expect(okAt).toBeGreaterThanOrEqual(0);
+		const okBranch = w2.slice(okAt, w2.indexOf("return;", okAt));
+		expect(okBranch).toContain('show(SUCCESS_TEXT + "続けて送る場合は、ページを再読み込みしてください。", "ok")');
+		// 成功の文面は1か所で定義し、送信直後と第2段の2か所から使う（長文のコピーが無い）
+		expect(code.match(/var SUCCESS_TEXT =/g)).toHaveLength(1);
+		expect(code.match(/5分たっても/g)).toHaveLength(1);
+		// 3か所：送信直後／第2段／callback での戻し
+		expect(code.match(/show\(SUCCESS_TEXT/g)).toHaveLength(3);
+		const def = between(code, "var SUCCESS_TEXT =", ";\n");
+		expect(def).toContain("5分たっても控えのメールが届かない場合は");
+		expect(def).toContain("ご入力いただいたメールアドレスに誤りがある場合があります。");
+		expect(okBranch).not.toContain("tokenProblem");
+		const rest = w2.slice(w2.indexOf("return;", okAt));
+		expect(rest).toContain("showTokenProblem(\"確認を取り直せませんでした。お手数ですが、入力内容を控えてから、ページを再読み込みしてください。\", \"error\")");
+		// C-13：規則＝<script> 内の、コメントでない行のうち「再読み込み」を含む文面は、
+		// 成功時の追記を除いてすべて「入力内容を控えてから」を含む（本文が残りうる失敗に控えを促す）。
+		// 文面の判断は3度ひっくり返ったので、件数だけでなく規則でも守る。
+		const scriptOnly = code.slice(code.indexOf("<script"), code.lastIndexOf("</script>"));
+		// コメント行は除く（雛形には「再読み込み」を含む日本語コメントが4行入る。下の生 show( の数え方と同じやり方）。
+		// 経緯：旧規則は「ページを再読み込み」で拾っていたため、コメントは字句が違って当たらず、除外を外しても件数が狂わなかった（変異 M-n が落ちない＝除外が空振り）。
+		// 「再読み込み」に広げた今は、コメント4行が当たるので、除外を外すと件数が狂う（M-n が落ちる）。
+		// 広げたもう1つの利点：「画面を再読み込み」のような言い換えも規則に乗る（旧規則は「ページを再読み込み」という特定の言い方しか見ず、書き換えるとすり抜けた）。
+		const reloadLines = scriptOnly
+			.split("\n")
+			.filter((l) => !/^\s*\/\//.test(l))
+			.filter((l) => l.includes("再読み込み"))
+			// 成功時の追記は除外：送信に成功して form.reset() が走った後なので、控えるものが無い
+			.filter((l) => !l.includes('SUCCESS_TEXT + "続けて送る場合は、ページを再読み込みしてください。"'));
+		expect(reloadLines).toHaveLength(5);
+		for (const l of reloadLines) expect(l).toContain("入力内容を控えてから");
+		expect(code.match(/入力内容を控えてから/g)).toHaveLength(5);
+		expect(code).toContain("確認に失敗しました。お手数ですが、入力内容を控えてから、ページを再読み込みして");
+		expect(code).toContain("読み込みに失敗しました。お手数ですが、入力内容を控えてから、ページを再読み込みしてください。");
+		// 負の対照1：成功の追記に助言が無い
+		expect(okBranch).not.toContain("入力内容を控えてから");
+		expect(code).toContain("確認の読み込みに失敗しました。お手数ですが、入力内容を控えてから、ページを再読み込みしてください。");
+		// 通信失敗（送信 submit の catch）：入力は画面に残り、札を取り直せば押せる。再読み込みも「控えてから」も案内しない
+		// 負の対照2・3：指すのは「札の取得」の catch ではなく、resetTurnstile() の直後に通信失敗を出す送信の catch
+		const submitCatchAt = code.indexOf('show("通信に失敗しました。');
+		expect(submitCatchAt).toBeGreaterThan(-1);
+		const submitCatchMsg = code.slice(submitCatchAt, code.indexOf('", "error");', submitCatchAt));
+		expect(submitCatchMsg).toBe("show(\"通信に失敗しました。接続を確かめてください。確認を取り直せたら、もう一度お試しください。");
+		expect(submitCatchMsg).not.toContain("ページを再読み込み");
+		expect(submitCatchMsg).not.toContain("入力内容を控えてから");
+		expect(code).not.toContain("接続を確かめてページを再読み込み");
+	});
+
+	it("札まわりの失敗表示は showTokenProblem 1つを通る。成功の表示は上書きしない（型で守る）", async () => {
+		const code = await snippet();
+		// 1つだけ定義され、中に「成功なら何もしない」がある（tokenProblem と show より前）
+		expect(code.match(/var showTokenProblem = /g)).toHaveLength(1);
+		const fn = between(code, "var showTokenProblem = function (text, tone) {", "  };");
+		// C-11：書き込む tone で分ける。busy は ok と error の両方を、error は ok だけを上書きしない
+		expect(fn).toContain('if (tone === "busy" && (current === "ok" || current === "error")) return;');
+		expect(fn).toContain('if (tone === "error" && current === "ok") return;');
+		// 送信中は出さない
+		expect(fn).toContain("if (sending) return;");
+		expect(fn.indexOf("if (sending) return;")).toBeLessThan(fn.indexOf("tokenProblem = true;"));
+		expect(fn.indexOf('current === "ok") return;')).toBeLessThan(fn.indexOf("tokenProblem = true;"));
+		// T-10：busy 規則の位置も固定（空振り防止の toContain を先に）
+		expect(fn).toContain('(current === "ok" || current === "error")) return;');
+		expect(fn.indexOf('(current === "ok" || current === "error")) return;')).toBeLessThan(fn.indexOf("tokenProblem = true;"));
+		// B-22：current は「いま人に見えている文面」の tone（隠れていれば空）
+		expect(fn).toContain('var current = status && !status.hidden ? status.dataset.tone : "";');
+		expect(fn.indexOf('current === "ok") return;')).toBeLessThan(fn.indexOf("show(text, tone);"));
+		// 生の show( の総数を固定する。増えたら成功の表示を壊しうる。増やすならこの数と理由を書き換える
+		// （コメント行は数えない）内訳：show本体の呼び出し1／第2段／arm 3／callback／送信中／成功／失敗／通信失敗 = 10
+		const codeOnly = code.split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+		expect(codeOnly.match(/(?<![A-Za-z])show\(/g)).toHaveLength(10);
+		// 4：callback の消し込みは、成功の表示を消さない（旗は条件の外で下ろす）
+		const cb2 = between(code, "callback: function () {", '"expired-callback"');
+		expect(cb2).toContain('status.dataset.tone !== "ok") status.hidden = true;');
+		expect(cb2.indexOf("tokenProblem = false;")).toBeLessThan(cb2.indexOf("status.hidden = true;"));
+		// show() そのものには判定を入れない（次の送信の「送信しています…」が出なくなる）
+		const showDef = between(code, "var show = function (text, tone) {", "  };");
+		expect(showDef).not.toContain("dataset.tone");
+		// 呼び出しは3か所：第1段・第2段の失敗側・error-callback
+		expect(code.match(/showTokenProblem\(/g)).toHaveLength(3);
+		// 3か所とも生の show( を直接呼ばない（負の対照）。見張り全体と error-callback の中
+		const start = between(code, "var startWatch = function (fromStart) {", "  var arm = ");
+		const w1 = between(start, "watch1 = setTimeout", "}, 3000);");
+		expect(w1).not.toContain("show(");
+		expect(w1).toContain("showTokenProblem(");
+		const w2 = between(start, "watch2 = setTimeout", "}, 20000);");
+		const w2fail = w2.slice(w2.indexOf("return;", w2.indexOf('dataset.tone === "ok"')));
+		expect(w2fail).not.toMatch(/(?<!showTokenProblem|[A-Za-z])show\(/);
+		expect(w2fail).toContain("showTokenProblem(");
+		const err = between(code, '"error-callback": function () {', "    } catch (e) {");
+		expect(err).not.toMatch(/(?<![A-Za-z])show\(/);
+		expect(err).toContain("showTokenProblem(");
+	});
+
+	it("B-13：render() は try の中。失敗したら既存の文面を出す（位置）", async () => {
+		const code = await snippet();
+		const at = code.indexOf("window.turnstile.render(");
+		const tryAt = code.lastIndexOf("try {", at);
+		const catchAt = code.indexOf("} catch (e) {", at);
+		expect(tryAt).toBeGreaterThan(code.indexOf("await turnstileReady;"));
+		expect(catchAt).toBeGreaterThan(at);
+		expect(code.slice(catchAt, catchAt + 200)).toContain("確認の読み込みに失敗しました。お手数ですが、入力内容を控えてから、ページを再読み込みしてください。");
+	});
+
+	it("B-14：状態表示は最初から「確認を読み込んでいます…」が静的に入っている（スクリプトが動かなくても待ちと読める）", async () => {
+		const code = await snippet();
+		expect(code).toMatch(/<p class="contact__status" data-status[^>]*>確認を読み込んでいます…<\/p>/);
+		expect(code.match(/<p class="contact__status"[^>]*>/)?.[0]).not.toContain("hidden");
+	});
+
+	it("サイトキーを雛形に焼かない（負の対照）", async () => {
+		const code = await snippet();
+		expect(code).not.toContain("data-sitekey");
+		expect(code).not.toContain("cf-turnstile");
+		expect(code).not.toContain("0x4AAAAAAAAAAAAAAAAAAAAA");
+		expect(code).not.toMatch(/0x[0-9A-Za-z]{10,}/);
+		// サイトキーは token の返りから受け取る
+		expect(code).toContain("sitekey: result.siteKey");
+	});
+
+	it("札が取れないときはフォームを隠して準備中を出す。探す範囲は雛形の中（フォームの親）に限る", async () => {
+		const code = await snippet();
+		const miss = between(code, "if (!result || !result.ok", "tokenField.value = result.token;");
+		expect(miss).toContain("form.hidden = true;");
+		expect(miss).toContain("notReady.hidden = false");
+		expect(code).toContain('form.parentNode.querySelector("[data-not-ready]")');
+		expect(code).not.toContain('document.querySelector("[data-not-ready]")');
+		expect(code).toContain("フォームは準備中です");
+		expect(code).toContain("5分たっても控えのメールが届かない場合は");
+	});
+
+	it("罠の欄は、インラインの style でも隠す（<style> を消しても見えない）", async () => {
+		const code = await snippet();
+		const tag = code.match(/<div class="contact__trap"[^>]*>/)?.[0] ?? "";
+		expect(tag).toContain('style="position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden"');
+		// <style> を丸ごと消した文字列でも残る
+		const withoutStyle = code.slice(0, code.lastIndexOf("\n<style>"));
+		expect(withoutStyle).toContain('class="contact__trap"');
+		expect(withoutStyle).toContain("left:-9999px");
+		// <style> 側は left を inset-inline-start より前に併記する（古い Safari / Chrome）
+		const css = code.slice(code.lastIndexOf("\n<style>"));
+		expect(css).toMatch(/\.contact__trap \{[^}]*left: -9999px;[^}]*inset-inline-start: -9999px;/);
+		// コメントが実態と合っている
+		expect(code).toContain("インライン style で隠す");
+		expect(code).not.toContain("CSS で隠す");
+	});
+
+	it("<form> に action（受け口の URL）がある。HTML 属性として逃がす", async () => {
+		const code = await snippet();
+		expect(code).toMatch(/<form [^>]*method="post"[^>]*action="[^"]*\/submit"/);
+		// 属性として危ない文字は、そのままでは入らない
+		const tricky = formSnippet('https://x.test/a?b=1&c="d"<e', "/token");
+		expect(tricky).toContain('action="https://x.test/a?b=1&amp;c=&quot;d&quot;&lt;e"');
+		expect(tricky).not.toContain('c="d"');
+	});
+
+	it("貼り先のサイトの CSS 変数を参照しない。使う --contact-* は .contact の中で定義している", async () => {
+		const code = await snippet();
+		const css = code.slice(code.lastIndexOf("\n<style>"));
+		expect(css).not.toMatch(/var\(--(?!contact-)/);
+		for (const name of ["--color-surface", "--color-border", "--color-text", "--color-bg", "--color-text-muted"]) {
+			expect(code).not.toContain(name);
+		}
+		const root = css.match(/\.contact \{([^}]*)\}/)?.[1] ?? "";
+		const used = [...css.matchAll(/var\((--contact-[a-z-]+)/g)].map((m) => m[1]);
+		expect(used.length).toBeGreaterThan(0);
+		for (const name of new Set(used)) {
+			expect(root, `${name} が .contact の中で定義されていない`).toContain(`${name}:`);
+		}
+		// 入力欄の文字色と背景は、必ず対で自分で持つ（貼り先が片方だけ暗くても読める）
+		expect(css).toMatch(/\.contact__field input[^{]*\{[^}]*color: var\(--contact-text\)[^}]*background: var\(--contact-surface\)/);
+	});
+
+	it("<noscript> が <form> の直前にあり、JS が要る旨だけを出す（宛先は出さない）", async () => {
+		const code = await snippet();
+		const ns = between(code, "<noscript>", "</noscript>");
+		expect(ns).toContain("このフォームの送信には JavaScript が必要です。恐れ入りますが、有効にしてからお送りください。");
+		expect(ns).not.toContain("@");
+		expect(ns).not.toContain("mailto");
+		expect(code.indexOf("</noscript>")).toBeLessThan(code.indexOf("<form "));
+		// 直前（間にあるのはコメントだけ）
+		const gap = code.slice(code.indexOf("</noscript>") + "</noscript>".length, code.indexOf("<form "));
+		expect(gap.replace(/<!--[\s\S]*?-->/g, "").trim()).toBe("");
+	});
+
+	it("エラー文が入力欄に結び付く：id と aria-describedby が対で、表示時に aria-invalid を立てる", async () => {
+		const code = await snippet();
+		for (const field of ["name", "email", "message"]) {
+			expect(code).toContain(`id="contact-error-${field}" data-error-for="${field}"`);
+			expect(code).toMatch(new RegExp(`name="${field}"[^>]*aria-describedby="contact-error-${field}"`));
+		}
+		const loop = between(code, "if (result && result.fields) {", "resetTurnstile();");
+		expect(loop).toContain('setAttribute("aria-invalid", "true")');
+	});
+
+	it("/token と /submit の両方に credentials: omit（公開ルートは Cookie を送らない）", async () => {
+		const code = await snippet();
+		expect(code).toMatch(/fetch\(TOKEN_URL, \{ credentials: "omit"/);
+		expect(code).toMatch(/fetch\(SUBMIT_URL, \{[^}]*credentials: "omit"/);
+		expect(code).toContain("公開ルートなので Cookie を送らない");
+	});
+
+	it("単独で貼る物として、横の余白・中央寄せ・強調したエラー色を自分で持つ", async () => {
+		const code = await snippet();
+		const css = code.slice(code.lastIndexOf("\n<style>"));
+		const root = css.match(/\.contact \{([^}]*)\}/)?.[1] ?? "";
+		expect(root).toMatch(/padding-inline: 1rem;/); // 1rem（既定の文字サイズで16px）
+		expect(root).toContain("margin-inline: auto;");
+		expect(root).toContain("max-width:");
+		expect(root).toContain("box-sizing: border-box;");
+		// エラー：色だけに頼らず太字を併用
+		expect(css).toMatch(/\.contact__error \{[^}]*font-weight: 700;[^}]*color: var\(--contact-error\)/);
+		expect(css).toContain("/* 単独で貼るので、reset に頼らず自分で持つ */");
+	});
+
+	it("外せる <style> が末尾に1つあり、直前に外し方と、消しても罠が隠れたままのコメントがある（字句の有無のみ）", async () => {
+		const code = await snippet();
+		expect(code.match(/^<style>$/gm)).toHaveLength(1);
+		expect(code.trimEnd().endsWith("</style>")).toBe(true);
+		const note = code.slice(code.lastIndexOf("<!--\n  最低限の見た目"), code.lastIndexOf("\n<style>"));
+		expect(note).toContain("この <style> ごと消せば、サイトの既定の見た目になります");
+		expect(note).toContain("<style> を消しても、罠の欄は隠れたままです");
+		expect(code).toContain(".contact__field");
+	});
+
+	it("説明文：前提（同一オリジン・CSP・管理画面を同じドメインで開く）と、<style> を消しても罠が隠れたままであることを書く（字句の有無のみ）", async () => {
+		host = await setup();
+		const page = await host.admin.loadPage("/settings");
+		const idx = page.blocks.findIndex((b) => b.type === "code");
+		const ctx = page.blocks[idx - 1] as { type?: string; text?: string };
+		expect(ctx.type).toBe("context");
+		const text = String(ctx.text);
+		expect(text).toContain("同じオリジン");
+		expect(text).toContain("CSP");
+		expect(text).toContain("https://challenges.cloudflare.com");
+		expect(text).toContain("同じドメインで管理画面を開いてからコピー");
+		expect(text).toContain("<style> を消しても、罠の欄は隠れたままです");
+		expect(text).not.toContain("そのまま貼れば動きます。札");
+	});
+});
+
+/**
+ * README は配る tarball に入る。雛形の説明が、実装と食い違ったまま届かないように守る。
+ * 文字列検査のみ（字句の有無のみ）。
+ */
+describe("README（配布物）", () => {
+	it("雛形にサイトキーが入る、と言わない（負の対照）。入らないことと、包みの形を書く（字句の有無のみ）", () => {
+		expect(readme).not.toContain("いまのサイトキー");
+		expect(readme).not.toContain("サイトキーが入った");
+		expect(readme).not.toContain("HTML を押しつけない");
+		expect(readme).toContain("サイトキーは雛形に入らない");
+		expect(readme).toContain('{ "success": true, "data": { … } }');
+		expect(readme).toContain("インラインの `style`");
+		// B-10：件数を書かない（書くと腐る。件数は pnpm test の出力で見る）
+		expect(readme).not.toMatch(/試験[^\n]*\d+\s*(通り|件)/);
+		expect(readme).not.toMatch(/\d+\s*(通り|件)の試験/);
 	});
 });
